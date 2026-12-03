@@ -37,7 +37,8 @@ Use the OpenCode V2 CLI connected to the same server as this session, and `jq`. 
 
 ```sh
 umask 077
-OC=${OPENCODE_BIN:-opencode}
+OC=$(command -v "${OPENCODE_BIN:-opencode}") || { echo "OpenCode V2 CLI not found" >&2; exit 1; }
+[[ $OC == /* && -x $OC ]] || { echo "Set OPENCODE_BIN to the absolute path of the OpenCode V2 CLI or wrapper" >&2; exit 1; }
 ME=$OPENCODE_SESSION_ID                                  # this session
 MO=${XDG_DATA_HOME:-$HOME/.local/share}/opencode/master     # your notes and watch list
 HEALTH=${XDG_CONFIG_HOME:-$HOME/.config}/opencode/bin/mo-health
@@ -46,7 +47,7 @@ mkdir -p "$MO"
 
 Check once per session: `"$OC" api get "/api/session/$ME" | jq -r '.data.agent'` must print `MasterOverseer`. If it does not, stop and tell the user which CLI or server needs correcting.
 
-Write message text to a private temporary file with the write tool and let `jq --rawfile` read it. Do not paste message text into shell commands, where it could be interpreted as shell syntax.
+Create a private temporary directory with `mktemp -d "${TMPDIR:-/tmp}/opencode-master.XXXXXXXX"`. Write message text inside it with the write tool and let `jq --rawfile` read it. Do not paste message text into shell commands.
 
 ### Start an overseer
 
@@ -61,8 +62,8 @@ TAG="[mo-${ME: -6}]"                                     # marks the session as 
 SID=$("$OC" api post /api/session --data "$(jq -n --arg title "$TAG <short title>" --arg dir "<absolute worktree or repo path>" \
   '{agent:"overseer", title:$title, location:{directory:$dir}, permissions:[{action:"question",resource:"*",effect:"deny"}]}')" | jq -r '.data.id')
 [[ $SID == ses_* ]] || { echo "session was not created" >&2; exit 1; }
-"$OC" api put "/api/experimental/session/$SID/instructions/entries/main-session" --data "$(jq -n --arg me "$ME" \
-  '{value:("You report to the main session " + $me + ". The user reads that session, not this one. Follow the \"Reporting to the main session\" section of your first brief. If you can no longer see it, read the first user message in this session through the OpenCode API.")}')"
+"$OC" api put "/api/experimental/session/$SID/instructions/entries/main-session" --data "$(jq -n --arg me "$ME" --arg oc "$OC" \
+  '{value:("You report to the main session " + $me + ". The user reads that session, not this one. Follow the \"Reporting to the main session\" section of your first brief. If you can no longer see it, recover the brief with: " + ($oc|@sh) + " api get \"/api/session/$OPENCODE_SESSION_ID/message?type=user&order=asc&limit=1\" | jq -r \".data[0].text\"")}')"
 "$OC" api post "/api/session/$SID/prompt" --data "$(jq -n --rawfile t "$BRIEF_FILE" --arg me "$ME" --arg oc "$OC" '{text:($t|gsub("<ME>";$me)|gsub("<OC>";($oc|@sh))), delivery:"queue"}')"
 echo "$SID"
 ```

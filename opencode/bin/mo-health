@@ -67,6 +67,7 @@ while (($#)); do
   esac
 done
 [[ -n "$main" ]] || { usage >&2; exit 1; }
+command -v "$OC" >/dev/null || die "OpenCode V2 CLI not found: $OC"
 command -v jq >/dev/null || die "jq is required"
 
 list="$dir/$main.sessions"

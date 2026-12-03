@@ -29,6 +29,8 @@ nvim
 
 The installer links your Neovim, Ghostty, and personal OpenCode configs.
 
+Master Overseer needs OpenCode V2 and `jq`. If `opencode` on PATH is a different binary, set `OPENCODE_BIN` to the absolute path of the V2 CLI in the OpenCode server's environment.
+
 ## Requirements
 
 - Neovim 0.11+
