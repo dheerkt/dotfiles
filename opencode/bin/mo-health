@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Health of the sessions a MasterOverseer session is driving.
+# Prints one JSON line per session, then a summary line. No model is involved.
+# Anything it cannot read is an error (exit 2), never reported as healthy.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: mo-health <main session id> [options]
+
+Reads the watch list in ${XDG_DATA_HOME:-~/.local/share}/opencode/master: one
+session id per line, anything after the id is ignored, blank lines and lines
+starting with # are skipped. The filename is <main id>.sessions.
+
+Options:
+  --wake       For the hourly check. Post one message to the main session when
+               a new problem appears, or when the check itself cannot run.
+               Pause the automation named mo-watch-<main id> when the watch
+               list is empty.
+  --limit N    Context size, in tokens, above which a session is "full".
+               Default 400000.
+  --stale MIN  Minutes of silence after which a running session is "stalled".
+               Default 30.
+  -h, --help   Show this help.
+
+States that need no action: working, idle (not running; it may be between its
+own timers, or finished).
+States that need attention: waiting (a permission prompt or form is open, in
+the session or one of its workers), stalled, failed (stopped on an error),
+stopped (interrupted by someone), full (context over the limit and still in
+use), gone (session no longer exists).
+
+Exit codes: 0 ok, 1 usage, 2 could not read something.
+EOF
+}
+
+umask 077
+OC=${OPENCODE_BIN:-opencode}
+dir="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/master"
+main="" wake=0 limit=400000 stale=30
+
+post_main() { # post_main TEXT: queue a message for the main session
+  "$OC" api post "/api/session/$main/synthetic" --data "$(jq -n --arg t "$1" '{text: $t, delivery: "queue"}')" >/dev/null 2>&1
+}
+
+# With --wake nobody reads stderr, so a check that cannot run must say so once.
+# Silence is the "all fine" signal and must never also mean "could not check".
+die() {
+  echo "mo-health: $1" >&2
+  if ((wake)) && [[ -n "$main" && "${2:-2}" == 2 ]]; then
+    local seen="$dir/$main.health"
+    if [[ "$(cat "$seen" 2>/dev/null || true)" != error ]]; then
+      post_main "[health check] could not check the sessions: $1. Nothing is known about them until this is fixed. Run mo-health yourself to see the error." && printf 'error' > "$seen"
+    fi
+  fi
+  exit "${2:-2}"
+}
+
+while (($#)); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --wake) wake=1; shift ;;
+    --limit) [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--limit needs a number" 1; limit="$2"; shift 2 ;;
+    --stale) [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--stale needs a number" 1; stale="$2"; shift 2 ;;
+    ses_*) [[ -z "$main" ]] || die "main session given twice" 1; main="$1"; shift ;;
+    *) die "unexpected argument: $1" 1 ;;
+  esac
+done
+[[ -n "$main" ]] || { usage >&2; exit 1; }
+command -v jq >/dev/null || die "jq is required"
+
+list="$dir/$main.sessions"
+seen="$dir/$main.health"
+[[ -r "$list" ]] || die "no watch list at $list"
+
+# get PATH [404ok]: prints the response body and returns 0. Returns 2 for any response
+# without "data", except a not-found session with 404ok, which prints the word "gone".
+# Callers run it as `x=$(get ...) || ...`: a `die` in here would only end the subshell.
+get() {
+  local out
+  out=$("$OC" api get "$1" 2>/dev/null) || true
+  if [[ -n "$out" ]] && jq -e 'type == "object" and has("data")' <<<"$out" >/dev/null 2>&1; then printf '%s' "$out"; return 0; fi
+  if [[ "${2:-}" == 404ok && -n "$out" ]] && jq -e 'type == "object" and ._tag == "SessionNotFoundError"' <<<"$out" >/dev/null 2>&1; then printf 'gone'; return 0; fi
+  echo "mo-health: could not read $1" >&2
+  return 2
+}
+
+sids=()
+while read -r sid _ || [[ -n "$sid" ]]; do
+  [[ -z "$sid" || "$sid" == \#* ]] && continue
+  [[ "$sid" == ses_* ]] || die "watch list line does not start with a session id: $sid"
+  sids+=("$sid")
+done < "$list"
+
+if ((${#sids[@]} == 0)); then
+  ((wake)) || die "watch list $list has no session ids" 1
+  autos=$(get "/api/experimental/automation?sessionID=$main") || die "could not read the automation list"
+  aid=$(jq -r --arg n "mo-watch-$main" '[.data[] | select(.name == $n and .status == "active")][0].id // empty' <<<"$autos")
+  if [[ -n "$aid" ]]; then
+    "$OC" api post "/api/experimental/automation/$aid/pause" >/dev/null 2>&1 || die "could not pause $aid"
+    echo "mo-health: watch list is empty; paused $aid"
+  fi
+  rm -f "$seen"
+  exit 0
+fi
+
+active=$(get /api/session/active) || die "could not read the list of running sessions"
+active=$(jq -ce '{data: (.data | if type == "object" then with_entries(.value = true) else error("data is not an object") end)}' <<<"$active") || die "could not read the list of running sessions"
+now=$(date +%s000)
+
+ids() { # ids PATH -> JSON array of the item ids in .data; [] for a session that is gone
+  local out
+  out=$(get "$1" 404ok) || return 2
+  [[ "$out" == gone ]] && { echo '[]'; return 0; }
+  jq -ce '.data | if type == "array" then map(.id) else error("data is not a list") end' <<<"$out" || return 2
+}
+
+report() { # report SID -> one JSON line; returns 2 if anything could not be read
+  local s=$1 info msgs comp jobs child prompts more
+  info=$(get "/api/session/$s" 404ok) || return 2
+  if [[ "$info" == gone ]]; then jq -nc --arg s "$s" '{sid: $s, title: "", state: "gone", mark: "gone"}'; return 0; fi
+  # Keep only the fields the verdict needs: a reply can be megabytes, too large to pass on.
+  msgs=$(get "/api/session/$s/message?type=assistant&order=desc&limit=8") || return 2
+  msgs=$(jq -ce '{data: (.data | if type == "array" then map({tokens, time: {created: .time.created}, finish, error, retry: (.retry | if . then {error: .error} else null end)}) else error("data is not a list") end)}' <<<"$msgs") || return 2
+  comp=$(get "/api/session/$s/message?type=compaction&order=desc&limit=1") || return 2
+  comp=$(jq -ce '{data: (.data | if type == "array" then map({status, time: {created: .time.created}}) else error("data is not a list") end)}' <<<"$comp") || return 2
+  jobs=$(get "/api/experimental/job?sessionID=$s&status=running&descendants=true") || return 2
+  jobs=$(jq -ce '{data: (.data | if type == "array" then map({kind, childSessionID}) else error("data is not a list") end)}' <<<"$jobs") || return 2
+  info=$(jq -ce '{data: (.data | if type == "object" then {title, outcome, time} else error("data is not an object") end)}' <<<"$info") || return 2
+  prompts=$(ids "/api/session/$s/permission") || return 2
+  more=$(ids "/api/session/$s/form") || return 2; prompts=$(jq -c --argjson m "$more" '. + $m' <<<"$prompts")
+  # A prompt raised inside a worker belongs to the worker's session, so look there too.
+  while read -r child; do
+    [[ -n "$child" ]] || continue
+    more=$(ids "/api/session/$child/permission") || return 2; prompts=$(jq -c --argjson m "$more" '. + $m' <<<"$prompts")
+    more=$(ids "/api/session/$child/form") || return 2; prompts=$(jq -c --argjson m "$more" '. + $m' <<<"$prompts")
+  done < <(jq -r '.data[] | select(.kind == "subagent") | .childSessionID' <<<"$jobs")
+  jq -nc --arg s "$s" --argjson now "$now" --argjson limit "$limit" --argjson stale "$stale" \
+    --argjson info "$info" --argjson active "$active" --argjson msgs "$msgs" --argjson comp "$comp" \
+    --argjson jobs "$jobs" --argjson prompts "$prompts" '
+    if (($active.data | type) != "object") or (($msgs.data | type) != "array") or (($comp.data | type) != "array")
+       or (($jobs.data | type) != "array") or (($info.data | type) != "object") then error("unexpected response shape") else . end
+    | $info.data as $i | ($msgs.data[0] // {}) as $new
+    | ($comp.data[0] // {}) as $c
+    | ([$msgs.data[] | select(.tokens != null) | select((.tokens.input + .tokens.cache.read + .tokens.cache.write) > 0)][0] // {}) as $sized
+    | (if ($c.status == "completed") and (($c.time.created // 0) > ($sized.time.created // 0)) then 0
+       else (($sized.tokens.input // 0) + ($sized.tokens.cache.read // 0) + ($sized.tokens.cache.write // 0)) end) as $ctx
+    | ($active.data | has($s)) as $running
+    | ($jobs.data | length) as $njobs
+    # Workers still running mean the session is alive. A background shell does not: a dev
+    # server left running must not hide a session that failed or was stopped.
+    | ([$jobs.data[] | select(.kind == "subagent")] | length) as $nworkers
+    | ([0, ((($now - $i.time.updated) / 60000) | floor)] | max) as $quiet
+    | (if ($prompts | length) > 0 then "waiting"
+       elif $running and $quiet >= $stale and $njobs == 0 then "stalled"
+       elif ($running | not) and $nworkers == 0 and $i.outcome == "interrupted" then "stopped"
+       elif ($running | not) and $nworkers == 0 and ($i.outcome == "failed" or $new.finish == "error") then "failed"
+       elif $ctx >= $limit and ($running or $njobs > 0) then "full"
+       elif $running or $njobs > 0 then "working"
+       else "idle" end) as $state
+    | {sid: $s, title: ($i.title // ""), state: $state, running: $running, quiet_min: $quiet,
+       context_tokens: $ctx, running_jobs: $njobs, open_prompts: ($prompts | length),
+       error: (($new.error // $new.retry.error) | if . then ([.type, (.status // empty | tostring), ((.message // "")[0:160])] | join(" ")) else null end),
+       # What makes this problem a new one: a different prompt, or a new failure after a restart.
+       mark: (if $state == "waiting" then ($prompts | sort | join(","))
+              elif $state == "failed" or $state == "stopped" then (($i.time.idle // 0) | tostring)
+              else $state end)}'
+}
+
+rows=()
+for sid in "${sids[@]}"; do
+  row=$(report "$sid") || die "could not check $sid"
+  jq -e '.state' <<<"$row" >/dev/null 2>&1 || die "could not check $sid"
+  rows+=("$row")
+done
+
+printf '%s\n' "${rows[@]}" | jq -c 'del(.mark)'
+summary=$(printf '%s\n' "${rows[@]}" | jq -sc '{
+  total: length,
+  working: ([.[] | select(.state == "working")] | length),
+  idle: ([.[] | select(.state == "idle")] | length),
+  attention: [.[] | select(.state | IN("waiting", "stalled", "failed", "stopped", "full", "gone"))
+              | {sid, title, state, quiet_min, context_tokens, open_prompts, error, mark}]
+}') || die "could not summarise the sessions"
+jq -c '.attention |= map(del(.mark))' <<<"$summary"
+
+((wake)) || exit 0
+
+# Alert about problems that were not in the last saved set, so an unchanged problem is
+# reported once and fixing one problem does not re-report the others.
+keys=$(jq -c '[.attention[] | [.sid, .state, .mark]]' <<<"$summary")
+old='[]'
+if [[ -s "$seen" ]] && jq -e 'type == "array"' "$seen" >/dev/null 2>&1; then old=$(jq -c . "$seen"); fi
+fresh=$(jq -c --argjson old "$old" '[.attention[] | select(([.sid, .state, .mark]) as $k | ($old | index([$k])) | not)]' <<<"$summary") \
+  || die "could not compare with the last alert"
+if [[ "$(jq 'length' <<<"$fresh")" -gt 0 ]]; then
+  post_main "$(jq -r '"[health check] These sessions need attention:\n" + (map("- " + .sid + " (" + .title + "): " + .state
+      + (if .state == "gone" then "" else ", quiet " + (.quiet_min | tostring) + " min, context " + (.context_tokens | tostring) + " tokens" end)
+      + (if .open_prompts > 0 then ", " + (.open_prompts | tostring) + " open prompt(s)" else "" end)
+      + (if .error then ", error: " + .error else "" end)) | join("\n"))' <<<"$fresh")" || die "could not alert the main session"
+fi
+if [[ "$keys" == "[]" ]]; then rm -f "$seen"; else printf '%s' "$keys" > "$seen"; fi
